@@ -22,8 +22,27 @@
 
 #import <Cocoa/Cocoa.h>
 
+static int *appendIfUnique( int *array, int *arr_size, int value )
+{
+    for ( int i = 0; i < *arr_size; i++ ) {
+        if ( array[i] == value )
+            return array; /* already present */
+    }
+
+    int *new_array = realloc( array, sizeof( int ) * ( *arr_size + 1 ) );
+    if ( !new_array ) {
+        fgWarning( "%s(): memory allocation failure", __FUNCTION__ );
+        return array;
+    }
+
+    new_array[( *arr_size )++] = value;
+    return new_array;
+}
+
 int fgPlatformGlutDeviceGet( GLenum eWhat )
 {
+    AUTORELEASE_POOL;
+
     switch ( eWhat ) {
     case GLUT_HAS_KEYBOARD:
         return 1;
@@ -43,12 +62,32 @@ int fgPlatformGlutDeviceGet( GLenum eWhat )
 
 int fgPlatformGlutGet( GLenum eWhat )
 {
-    NSWindow *win = (NSWindow *)fgStructure.CurrentWindow->Window.Handle;
+    AUTORELEASE_POOL;
+
+    if ( !fgStructure.CurrentWindow )
+        return 0;
+
+    NSWindow *win         = (NSWindow *)fgStructure.CurrentWindow->Window.Handle;
+    NSView   *view        = (NSView *)fgStructure.CurrentWindow->Window.pContext.View;
+    BOOL      isSubWindow = fgStructure.CurrentWindow->Parent ? YES : NO;
 
     switch ( eWhat ) {
 
+    /*
+     * Note: Returns the content area position, not the window frame position.
+     * This differs from the original GLUT behavior. See docs/api.md#conventions
+     */
     case GLUT_WINDOW_X:
     case GLUT_WINDOW_Y: {
+        if ( isSubWindow && view && [view superview] ) {
+            NSRect  frame   = [view frame];
+            CGFloat parentH = [[view superview] bounds].size.height;
+            if ( eWhat == GLUT_WINDOW_X )
+                return frame.origin.x;
+            else
+                return (int)( parentH - frame.origin.y - frame.size.height );
+        }
+
         NSRect frame   = [win frame];
         NSRect content = [win contentRectForFrameRect:frame];
         if ( eWhat == GLUT_WINDOW_X )
@@ -58,6 +97,8 @@ int fgPlatformGlutGet( GLenum eWhat )
     }
 
     case GLUT_WINDOW_BORDER_WIDTH:
+        if ( isSubWindow )
+            return 0;
         /* Returns the width of the left or right border */
         {
             NSRect frame   = [win frame];
@@ -67,6 +108,8 @@ int fgPlatformGlutGet( GLenum eWhat )
         }
 
     case GLUT_WINDOW_HEADER_HEIGHT:
+        if ( isSubWindow )
+            return 0;
         /* Returns the height of the title bar */
         {
             NSRect frame   = [win frame];
@@ -76,6 +119,14 @@ int fgPlatformGlutGet( GLenum eWhat )
 
     case GLUT_WINDOW_WIDTH:
     case GLUT_WINDOW_HEIGHT: {
+        if ( isSubWindow && view ) {
+            NSRect frame = [view bounds];
+            if ( eWhat == GLUT_WINDOW_WIDTH )
+                return frame.size.width;
+            else
+                return frame.size.height;
+        }
+
         NSRect frame = [win contentRectForFrameRect:[win frame]];
         if ( eWhat == GLUT_WINDOW_WIDTH )
             return frame.size.width;
@@ -188,21 +239,79 @@ int fgPlatformGlutGet( GLenum eWhat )
 
 int *fgPlatformGlutGetModeValues( GLenum eWhat, int *size )
 {
-    /*
-     * There is no documentation for this function in the freeglut API, nor is
-     * it used in the test suite.  It seems to be a way to get a list of values
-     * for a given mode.  The size parameter is set to the number of values
-     * returned.  The return value is a pointer to an array of integers.
-     */
+    AUTORELEASE_POOL;
 
-    NO_IMPL;
+    int *supportedModes = NULL;
+
+    if ( !size ) {
+        fgError( "fgPlatformGlutGetModeValues: size pointer is NULL" );
+        return NULL;
+    }
 
     switch ( eWhat ) {
-    case GLUT_AUX:
-    case GLUT_MULTISAMPLE:
+    case GLUT_AUX: {
+        /*
+         * Query available auxiliary buffer counts.
+         *
+         * Cocoa typically supports up to 2 aux buffers, but we will check up to
+         * MAX_AUX_BUFFERS
+         */
+
+        const int MAX_AUX_BUFFERS = 4;
+
+        /* The "query" is really enumerating pixel formats and record the ones that work */
+        for ( int auxCount = 0; auxCount <= MAX_AUX_BUFFERS; auxCount++ ) {
+            NSOpenGLPixelFormatAttribute attrs[] = { NSOpenGLPFAAccelerated, NSOpenGLPFAAuxBuffers, auxCount, 0 };
+
+            NSOpenGLPixelFormat *pixelFormat = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+            if ( pixelFormat != nil ) {
+                GLint actualAuxBuffers = 0;
+                [pixelFormat getValues:&actualAuxBuffers forAttribute:NSOpenGLPFAAuxBuffers forVirtualScreen:0];
+                supportedModes = appendIfUnique( supportedModes, size, actualAuxBuffers );
+                [pixelFormat release];
+            }
+        }
+
+        break;
+    }
+
+    case GLUT_MULTISAMPLE: {
+        /*
+         * Query available MSAA sample counts
+         *
+         * Unfortunately, Modern macOS GPUs only support up to 4 sample counts.
+         * But will check common counts for older hardware and hopeful future
+         * support
+         */
+        int queryModes[] = { 0, 1, 2, 4, 8, 16, 32, 64 };
+        int queryCnt     = sizeof( queryModes ) / sizeof( queryModes[0] );
+
+        /* The "query" is really enumerating pixel formats and record the ones that work */
+        for ( int i = 0; i < queryCnt; i++ ) {
+            NSOpenGLPixelFormatAttribute attrs[] = { NSOpenGLPFAAccelerated,
+                NSOpenGLPFAMultisample,
+                NSOpenGLPFASampleBuffers,
+                1,
+                NSOpenGLPFASamples,
+                queryModes[i],
+                0 };
+
+            NSOpenGLPixelFormat *pixelFormat = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+            if ( pixelFormat != nil ) {
+                GLint actualSamples = 0;
+                [pixelFormat getValues:&actualSamples forAttribute:NSOpenGLPFASamples forVirtualScreen:0];
+                supportedModes = appendIfUnique( supportedModes, size, actualSamples );
+                [pixelFormat release];
+            }
+        }
+
+        break;
+    }
+
     default:
         fgWarning( "glutGetModeValues: not implemented for %d", eWhat );
         break;
     }
-    return NULL;
+
+    return supportedModes;
 }

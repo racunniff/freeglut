@@ -26,6 +26,11 @@
 void fghOnReshapeNotify( SFG_Window *window, int width, int height, GLboolean forceNotify );
 void fghOnPositionNotify( SFG_Window *window, int x, int y, GLboolean forceNotify );
 
+void fghPlatformGetCursorPos( const SFG_Window *window, GLboolean client, SFG_XYUse *mouse_pos );
+void fgPlatformPositionWindow( SFG_Window *window, int x, int y );
+
+NSCursor *fghCocoaEffectiveCursor( const SFG_Window *window ); /* see fg_cursor_cocoa.m */
+
 /* CVDisplayLink callback function */
 CVReturn fgDisplayLinkCallback( CVDisplayLinkRef displayLink,
     const CVTimeStamp                           *now,
@@ -39,25 +44,113 @@ static const double fgWheelThreshold = 1.0; // Threshold for mouse wheel events.
 
 BOOL shouldQuit = NO;
 
+static NSRect fghUsableScreenFrameForWindow( const SFG_Window *window )
+{
+    AUTORELEASE_POOL;
+    if ( !window ) {
+        return NSZeroRect;
+    }
+
+    const SFG_Window *topLevel = window;
+    while ( topLevel->Parent && topLevel->Parent->Window.Handle ) {
+        topLevel = topLevel->Parent;
+    }
+
+    NSScreen *screen = [NSScreen mainScreen];
+
+    NSWindow *nsWindow = (NSWindow *)topLevel->Window.Handle;
+    if ( nsWindow.screen )
+        screen = nsWindow.screen;
+
+    return screen.visibleFrame;
+}
+
+static NSPoint fghFreeglutToCocoaScreenPoint( const SFG_Window *window, int x, int y, CGFloat height )
+{
+    AUTORELEASE_POOL;
+
+    NSRect frame = fghUsableScreenFrameForWindow( window );
+    return NSMakePoint( frame.origin.x + x, NSMaxY( frame ) - y - height );
+}
+
+static void fghCocoaContentOriginToFreeglut( const SFG_Window *window, NSRect contentRect, int *x, int *y )
+{
+    AUTORELEASE_POOL;
+
+    NSRect frame = fghUsableScreenFrameForWindow( window );
+
+    if ( x ) {
+        *x = (int)( contentRect.origin.x - frame.origin.x );
+    }
+    if ( y ) {
+        *y = (int)( NSMaxY( frame ) - NSMaxY( contentRect ) );
+    }
+}
+
+/*****************************************************************
+ * OpenGL View Interface (aka prototype)                         *
+ *****************************************************************/
+
+@interface                       fgOpenGLView : NSOpenGLView
+@property ( assign ) SFG_Window *fgWindow;
+// Trackers for currently held keys.
+// Special and standard key codes overlap, so we need to track them separately.
+@property ( strong ) NSMutableSet   *pressedStandardKeys;
+@property ( strong ) NSMutableSet   *pressedSpecialKeys;
+@property ( strong ) NSTrackingArea *mouseTrackingArea;
+
+- (void)releaseAllKeys;
+@end
+
 /*****************************************************************
  * Window Delegate                                               *
  *****************************************************************/
 
 @interface                       fgWindowDelegate : NSObject <NSWindowDelegate>
 @property ( assign ) SFG_Window *fgWindow; // Freeglut’s window structure
+@property ( assign ) BOOL        closeRequested;
 @end
 
 @implementation fgWindowDelegate
 
 - (BOOL)windowShouldClose:(NSWindow *)sender
 {
-    glutDestroyWindow( self.fgWindow->ID ); // Freeglut’s window cleanup
-    shouldQuit = YES;
-    return YES;
+    AUTORELEASE_POOL;
+
+    //
+    // Keep ownership/lifetime under freeglut control. AppKit closes the
+    // NSWindow immediately if we return YES, but freeglut destroys windows
+    // later via the WindowsToDestroy queue handled in fgCloseWindows.
+    //
+    if ( !self.fgWindow ) {
+        return YES;
+    }
+
+    if ( self.closeRequested ) { // idempotent guard
+        fgWarning( "Window close already requested" );
+    }
+    else {
+        self.closeRequested = YES;
+        glutDestroyWindow( self.fgWindow->ID ); // Queue freeglut cleanup
+        shouldQuit = YES;
+
+        // Handle ActionOnWindowClose the same way X11 and Windows do
+        if ( fgState.ActionOnWindowClose == GLUT_ACTION_EXIT ) {
+            fgDeinitialize( );
+            exit( 0 );
+        }
+        else if ( fgState.ActionOnWindowClose == GLUT_ACTION_GLUTMAINLOOP_RETURNS ) {
+            fgState.ExecState = GLUT_EXEC_STATE_STOP;
+        }
+    }
+
+    return NO;
 }
 
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification
 {
+    AUTORELEASE_POOL;
+
     BOOL isVisible               = [notification.object occlusionState] & NSWindowOcclusionStateVisible;
     self.fgWindow->State.Visible = isVisible;
 
@@ -68,15 +161,31 @@ BOOL shouldQuit = NO;
         INVOKE_WCB( *self.fgWindow, WindowStatus, ( GLUT_FULLY_COVERED ) );
     }
 }
+
+- (void)windowDidResignKey:(NSNotification *)notification
+{
+    AUTORELEASE_POOL;
+
+    NSWindow *window = notification.object;
+
+    // Release all keys and modifiers since we are going to lose focus.
+    // For subwindows, the key events may be owned by a subview rather than the contentView.
+    NSResponder *firstResponder = [window firstResponder];
+    if ( [firstResponder isKindOfClass:[fgOpenGLView class]] ) {
+        [(fgOpenGLView *)firstResponder releaseAllKeys];
+        return;
+    }
+
+    if ( [window.contentView isKindOfClass:[fgOpenGLView class]] ) {
+        [(fgOpenGLView *)window.contentView releaseAllKeys];
+    }
+}
+
 @end
 
 /*****************************************************************
- * OpenGL View                                                   *
+ * OpenGL View Implementation                                    *
  *****************************************************************/
-
-@interface                       fgOpenGLView : NSOpenGLView
-@property ( assign ) SFG_Window *fgWindow; // Freeglut’s window structure
-@end
 
 @implementation fgOpenGLView
 
@@ -87,6 +196,8 @@ BOOL shouldQuit = NO;
  */
 + (uint16_t)standardizeKeyCode:(uint16_t)key
 {
+    AUTORELEASE_POOL;
+
     switch ( key ) {
     case 0x7F:       // macOS Delete key (forward delete)
         return 0x08; // Maps to universal Backspace key code
@@ -103,6 +214,8 @@ BOOL shouldQuit = NO;
  */
 + (char)convertFunctionKeyToGlutSpecial:(uint16_t)key
 {
+    AUTORELEASE_POOL;
+
     switch ( key ) {
     case NSUpArrowFunctionKey:
         return GLUT_KEY_UP;
@@ -164,6 +277,8 @@ BOOL shouldQuit = NO;
  */
 + (char)convertModifierToGlutSpecial:(uint16_t)modifierKey
 {
+    AUTORELEASE_POOL;
+
     switch ( modifierKey ) {
     // macOS hardware key codes for modifier keys
     case 0x38: // Left Shift
@@ -186,15 +301,94 @@ BOOL shouldQuit = NO;
     return (char)modifierKey;
 }
 
-- (BOOL)acceptsFirstResponder
+- (instancetype)initWithFrame:(NSRect)frameRect pixelFormat:(NSOpenGLPixelFormat *)format
 {
-    return YES; // Allow the view to receive keyboard events
+    AUTORELEASE_POOL;
+
+    self = [super initWithFrame:frameRect pixelFormat:format];
+    if ( self ) {
+        _pressedStandardKeys = [[NSMutableSet alloc] init];
+        _pressedSpecialKeys  = [[NSMutableSet alloc] init];
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    AUTORELEASE_POOL;
+
+    if ( _mouseTrackingArea ) {
+        [self removeTrackingArea:_mouseTrackingArea];
+        [_mouseTrackingArea release];
+        _mouseTrackingArea = nil;
+    }
+
+    [_pressedStandardKeys release];
+    [_pressedSpecialKeys release];
+    [super dealloc];
+}
+
+// This allows the view to track mouse enter/exit events so we can trigger the
+// appropriate Entry callbacks.
+- (void)updateTrackingAreas
+{
+    AUTORELEASE_POOL;
+
+    if ( _mouseTrackingArea ) {
+        [self removeTrackingArea:_mouseTrackingArea];
+        [_mouseTrackingArea release];
+        _mouseTrackingArea = nil;
+    }
+
+    NSTrackingAreaOptions trackingOptions =
+        NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect | NSTrackingActiveInKeyWindow;
+    _mouseTrackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                      options:trackingOptions
+                                                        owner:self
+                                                     userInfo:nil];
+    [self addTrackingArea:_mouseTrackingArea];
+
+    [super updateTrackingAreas];
+}
+
+// Apply the glutSetCursor cursor (stored by fgPlatformSetCursor) whenever
+// AppKit rebuilds this view's cursor rects. A nil cursor (GLUT_CURSOR_INHERIT
+// all the way up) leaves the system default in place.
+- (void)resetCursorRects
+{
+    AUTORELEASE_POOL;
+
+    NSCursor *cursor = self.fgWindow ? fghCocoaEffectiveCursor( self.fgWindow ) : nil;
+    if ( cursor ) {
+        [self addCursorRect:self.bounds cursor:cursor];
+    }
+    else {
+        [super resetCursorRects];
+    }
 }
 
 #pragma mark Mouse Section
 
+// Emulate mouse button mapping based on modifier keys
++ (int)mapMouseButton:(NSEvent *)event button:(int)button
+{
+    if ( button != GLUT_LEFT_BUTTON )
+        return button;
+
+    switch ( [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask ) {
+    case NSEventModifierFlagControl:
+        return GLUT_RIGHT_BUTTON;
+    case NSEventModifierFlagOption:
+        return GLUT_MIDDLE_BUTTON;
+    default:
+        return GLUT_LEFT_BUTTON;
+    }
+}
+
 - (NSPoint)mouseLocation:(NSEvent *)event fromOutsideEvent:(BOOL)fromOutside
 {
+    AUTORELEASE_POOL;
+
     NSPoint mouseLoc;
     if ( fromOutside ) {
         // Get mouse location even when the event occurred outside the event (used for key events)
@@ -205,10 +399,13 @@ BOOL shouldQuit = NO;
         mouseLoc = [event locationInWindow];
     }
 
-    // Convert the point to view coordinates
+    // Convert the point to view coordinates (logical points)
     mouseLoc = [self convertPoint:mouseLoc fromView:nil];
-    int x    = (int)mouseLoc.x;
-    int y    = (int)( self.bounds.size.height - mouseLoc.y ); // Flip y for OpenGL
+
+    // Convert to backing coordinates (pixels) for consistency with window width/height
+    NSPoint backingLoc = [self convertPointToBacking:mouseLoc];
+    int     x          = (int)backingLoc.x;
+    int     y = (int)( [self convertRectToBacking:self.bounds].size.height - backingLoc.y ); // Flip y for OpenGL
 
     return NSMakePoint( x, y );
 }
@@ -216,40 +413,63 @@ BOOL shouldQuit = NO;
 /* Enable mouse movement events */
 - (BOOL)acceptsMouseMovedEvents
 {
+    AUTORELEASE_POOL;
+
     return YES;
 }
+
+// Unsure if we want this...
+#if 0
+/* Allow the view to receive mouse events for the first click */
+- (BOOL)acceptsFirstMouse:(NSEvent *)event
+{
+    return YES;
+}
+#endif
 
 /* Left button */
 - (void)mouseDown:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     [self handleMouseEvent:event withButton:GLUT_LEFT_BUTTON state:GLUT_DOWN];
 }
 
 - (void)mouseUp:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     [self handleMouseEvent:event withButton:GLUT_LEFT_BUTTON state:GLUT_UP];
 }
 
 /* Right button */
 - (void)rightMouseDown:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     [self handleMouseEvent:event withButton:GLUT_RIGHT_BUTTON state:GLUT_DOWN];
 }
 
 - (void)rightMouseUp:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     [self handleMouseEvent:event withButton:GLUT_RIGHT_BUTTON state:GLUT_UP];
 }
 
 /* Middle button */
 - (void)otherMouseDown:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     int button = ( [event buttonNumber] == 2 ) ? GLUT_MIDDLE_BUTTON : [event buttonNumber];
     [self handleMouseEvent:event withButton:button state:GLUT_DOWN];
 }
 
 - (void)otherMouseUp:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     int button = ( [event buttonNumber] == 2 ) ? GLUT_MIDDLE_BUTTON : [event buttonNumber];
     [self handleMouseEvent:event withButton:button state:GLUT_UP];
 }
@@ -257,48 +477,103 @@ BOOL shouldQuit = NO;
 /* Centralized handler for mouse events */
 - (void)handleMouseEvent:(NSEvent *)event withButton:(int)button state:(int)state
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
 
+    button = [self.class mapMouseButton:event button:button];
+
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:NO];
+
+    // Update window state mouse position for menu activation check
+    self.fgWindow->State.MouseX = (int)mouseLoc.x;
+    self.fgWindow->State.MouseY = (int)mouseLoc.y;
+
+    if ( fgCheckActiveMenu( self.fgWindow, button, state == GLUT_DOWN, mouseLoc.x, mouseLoc.y ) ) {
+        return;
+    }
+
     INVOKE_WCB( *self.fgWindow, Mouse, ( button, state, mouseLoc.x, mouseLoc.y ) );
 }
 
 /* Passive motion: mouse moves with no buttons pressed */
 - (void)mouseMoved:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
 
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:NO];
+
+    // Update window state mouse position
+    self.fgWindow->State.MouseX = (int)mouseLoc.x;
+    self.fgWindow->State.MouseY = (int)mouseLoc.y;
+
+    if ( self.fgWindow->ActiveMenu ) {
+        SFG_XYUse mouse_pos;
+        fghPlatformGetCursorPos( NULL, GL_FALSE, &mouse_pos );
+
+        self.fgWindow->ActiveMenu->Window->State.MouseX = mouse_pos.X - self.fgWindow->ActiveMenu->X;
+        self.fgWindow->ActiveMenu->Window->State.MouseY = mouse_pos.Y - self.fgWindow->ActiveMenu->Y;
+
+        fgUpdateMenuHighlight( self.fgWindow->ActiveMenu );
+        return;
+    }
+
     INVOKE_WCB( *self.fgWindow, Passive, ( mouseLoc.x, mouseLoc.y ) );
 }
 
 /* Active motion: left mouse moves with a button pressed */
 - (void)mouseDragged:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
 
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:NO];
+
+    // Update window state mouse position
+    self.fgWindow->State.MouseX = (int)mouseLoc.x;
+    self.fgWindow->State.MouseY = (int)mouseLoc.y;
+
+    if ( self.fgWindow->ActiveMenu ) {
+        SFG_XYUse mouse_pos;
+        fghPlatformGetCursorPos( NULL, GL_FALSE, &mouse_pos );
+
+        self.fgWindow->ActiveMenu->Window->State.MouseX = mouse_pos.X - self.fgWindow->ActiveMenu->X;
+        self.fgWindow->ActiveMenu->Window->State.MouseY = mouse_pos.Y - self.fgWindow->ActiveMenu->Y;
+
+        fgUpdateMenuHighlight( self.fgWindow->ActiveMenu );
+        return;
+    }
+
     INVOKE_WCB( *self.fgWindow, Motion, ( mouseLoc.x, mouseLoc.y ) );
 }
 
 - (void)rightMouseDragged:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     [self mouseDragged:event];
 }
 
 - (void)otherMouseDragged:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     [self mouseDragged:event];
 }
 
 - (void)scrollWheel:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
@@ -308,6 +583,10 @@ BOOL shouldQuit = NO;
 
     // Get mouse coordinates in the view
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:NO];
+
+    // Update window state mouse position
+    self.fgWindow->State.MouseX = (int)mouseLoc.x;
+    self.fgWindow->State.MouseY = (int)mouseLoc.y;
 
     double FGUNUSED deltaX = [event scrollingDeltaX];
     double          deltaY = [event scrollingDeltaY];
@@ -340,10 +619,60 @@ BOOL shouldQuit = NO;
     }
 }
 
+- (void)mouseEntered:(NSEvent *)event
+{
+    AUTORELEASE_POOL;
+
+    if ( !self.fgWindow ) {
+        fgError( "Freeglut window not set for %s", __func__ );
+    }
+
+    // If we are using subviews we need to make sure the correct view is the
+    // first responder so it can receive key events.
+    NSWindow *window = [self window];
+    if ( window && [window firstResponder] != self ) {
+        [window makeFirstResponder:self];
+    }
+
+    INVOKE_WCB( *self.fgWindow, Entry, ( GLUT_ENTERED ) );
+}
+
+- (void)mouseExited:(NSEvent *)event
+{
+    AUTORELEASE_POOL;
+
+    if ( !self.fgWindow ) {
+        fgError( "Freeglut window not set for %s", __func__ );
+    }
+
+    NSWindow *window = [self window];
+    if ( window && [window firstResponder] == self ) {
+        // Restore first responder on mouse exit: prefer parent subwindow, otherwise content view.
+        // This keeps subwindows receiving key events even when the cursor leaves their bounds.
+        if ( self.fgWindow->Parent ) {
+            [window makeFirstResponder:self.fgWindow->Parent->Window.pContext.View];
+        }
+        else {
+            [window makeFirstResponder:[window contentView]];
+        }
+    }
+
+    INVOKE_WCB( *self.fgWindow, Entry, ( GLUT_LEFT ) );
+}
+
 #pragma mark Key Section
+
+- (BOOL)acceptsFirstResponder
+{
+    AUTORELEASE_POOL;
+
+    return YES; // Allow the view to receive keyboard events
+}
 
 - (void)updateModifiers:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     // Update the modifier key state
     int modifiers = 0;
     if ( [event modifierFlags] & NSEventModifierFlagShift ) {
@@ -364,6 +693,8 @@ BOOL shouldQuit = NO;
 /* Handles individual modifier key changes */
 - (void)flagsChanged:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
@@ -401,16 +732,24 @@ BOOL shouldQuit = NO;
 
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:YES];
 
+    // Update window state mouse position
+    self.fgWindow->State.MouseX = (int)mouseLoc.x;
+    self.fgWindow->State.MouseY = (int)mouseLoc.y;
+
     if ( state == GLUT_DOWN ) {
+        [self.pressedSpecialKeys addObject:@( specialKey )];
         INVOKE_WCB( *self.fgWindow, Special, ( specialKey, mouseLoc.x, mouseLoc.y ) );
     }
     else {
+        [self.pressedSpecialKeys removeObject:@( specialKey )];
         INVOKE_WCB( *self.fgWindow, SpecialUp, ( specialKey, mouseLoc.x, mouseLoc.y ) );
     }
 }
 
 - (void)keyDown:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
@@ -419,23 +758,34 @@ BOOL shouldQuit = NO;
         return; // Ignore events with no characters
     }
 
-    unichar key    = [[event charactersIgnoringModifiers] characterAtIndex:0];
-    key            = [fgOpenGLView standardizeKeyCode:key];
+    // Only ignore the modifiers if we are dealing with unicode or non-ascii
+    // keys. This allows things like ctrl-r to be mapped to 0x12 instead of
+    // being treated like 'r' pressed with the ctrl modifier.
+    unichar key = [[event characters] characterAtIndex:0];
+    if ( [[event characters] length] > 1 || key > 0x7F ) {
+        key = [[event charactersIgnoringModifiers] characterAtIndex:0];
+    }
+    key = [fgOpenGLView standardizeKeyCode:key];
+
     char convKey   = [fgOpenGLView convertFunctionKeyToGlutSpecial:key];
     BOOL isSpecial = ( convKey != key );
 
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:YES];
 
     if ( isSpecial ) {
+        [self.pressedSpecialKeys addObject:@( convKey )];
         INVOKE_WCB( *self.fgWindow, Special, ( convKey, mouseLoc.x, mouseLoc.y ) );
     }
     else {
+        [self.pressedStandardKeys addObject:@( convKey )];
         INVOKE_WCB( *self.fgWindow, Keyboard, ( convKey, mouseLoc.x, mouseLoc.y ) );
     }
 }
 
 - (void)keyUp:(NSEvent *)event
 {
+    AUTORELEASE_POOL;
+
     if ( !self.fgWindow ) {
         fgError( "Freeglut window not set for %s", __func__ );
     }
@@ -444,19 +794,51 @@ BOOL shouldQuit = NO;
         return; // Ignore events with no characters
     }
 
-    uint16_t key   = [[event charactersIgnoringModifiers] characterAtIndex:0];
-    key            = [fgOpenGLView standardizeKeyCode:key];
+    unichar key = [[event characters] characterAtIndex:0];
+    if ( [[event characters] length] > 1 || key > 0x7F ) {
+        key = [[event charactersIgnoringModifiers] characterAtIndex:0];
+    }
+    key = [fgOpenGLView standardizeKeyCode:key];
+
     char convKey   = [fgOpenGLView convertFunctionKeyToGlutSpecial:key];
     BOOL isSpecial = ( convKey != key );
 
     NSPoint mouseLoc = [self mouseLocation:event fromOutsideEvent:YES];
 
     if ( isSpecial ) {
+        [self.pressedSpecialKeys removeObject:@( convKey )];
         INVOKE_WCB( *self.fgWindow, SpecialUp, ( convKey, mouseLoc.x, mouseLoc.y ) );
     }
     else {
+        [self.pressedStandardKeys removeObject:@( convKey )];
         INVOKE_WCB( *self.fgWindow, KeyboardUp, ( convKey, mouseLoc.x, mouseLoc.y ) );
     }
+}
+
+- (void)releaseAllKeys
+{
+    AUTORELEASE_POOL;
+
+    NSPoint mouseLoc = [[self window] mouseLocationOutsideOfEventStream];
+    mouseLoc         = [self convertPoint:mouseLoc fromView:nil];
+    int x            = (int)mouseLoc.x;
+    int y            = (int)( self.bounds.size.height - mouseLoc.y );
+
+    // Fire off the callbacks for any pressed keys
+    for ( NSNumber *keyObj in self.pressedStandardKeys ) {
+        char key = [keyObj charValue];
+        INVOKE_WCB( *self.fgWindow, KeyboardUp, ( key, x, y ) );
+    }
+    [self.pressedStandardKeys removeAllObjects];
+
+    for ( NSNumber *keyObj in self.pressedSpecialKeys ) {
+        char key = [keyObj charValue];
+        INVOKE_WCB( *self.fgWindow, SpecialUp, ( key, x, y ) );
+    }
+    [self.pressedSpecialKeys removeAllObjects];
+
+    // Clear modifier state
+    fgState.Modifiers = 0;
 }
 
 #pragma mark -
@@ -467,6 +849,7 @@ BOOL shouldQuit = NO;
 
 - (void)reshape
 {
+    AUTORELEASE_POOL;
     [super reshape];
 
     if ( !self.fgWindow ) {
@@ -476,9 +859,7 @@ BOOL shouldQuit = NO;
     /* Sync the context with the new drawable size. */
     [(NSOpenGLContext *)self.fgWindow->Window.Context update];
 
-    NSWindow *window        = self.fgWindow->Window.Handle;
-    NSRect    frame         = [window contentRectForFrameRect:[window frame]];
-    NSRect    backingBounds = [self convertRectToBacking:[self bounds]];
+    NSRect backingBounds = [self convertRectToBacking:[self bounds]];
 
     /* Update the window size */
     SFG_PlatformWindowState *pWState = &self.fgWindow->State.pWState;
@@ -498,7 +879,25 @@ BOOL shouldQuit = NO;
         glClear( GL_ACCUM_BUFFER_BIT );
 
     /* Update state and call callback, if there was a change */
-    fghOnPositionNotify( self.fgWindow, frame.origin.x, frame.origin.y, GL_FALSE );
+    if ( self.fgWindow->Parent ) {
+        NSView *parentView = [self superview];
+        NSRect  frame      = [self frame];
+        CGFloat parentH    = parentView ? parentView.bounds.size.height : 0;
+
+        int px = (int)frame.origin.x;
+        int py = (int)( parentH - frame.origin.y - frame.size.height );
+
+        fghOnPositionNotify( self.fgWindow, px, py, GL_FALSE );
+    }
+    else {
+        NSWindow *window = (NSWindow *)self.fgWindow->Window.Handle;
+        NSRect    frame  = [window contentRectForFrameRect:[window frame]];
+        int       px     = 0;
+        int       py     = 0;
+        fghCocoaContentOriginToFreeglut( self.fgWindow, frame, &px, &py );
+        fghOnPositionNotify( self.fgWindow, px, py, GL_FALSE );
+    }
+
     fghOnReshapeNotify( self.fgWindow, pWState->FrameBufferWidth, pWState->FrameBufferHeight, GL_FALSE );
 }
 
@@ -509,17 +908,56 @@ BOOL shouldQuit = NO;
  */
 void fgPlatformReshapeWindow( SFG_Window *window, int width, int height )
 {
-    printf( "fgPlatformReshapeWindow, width: %d, height: %d\n", width, height );
+    AUTORELEASE_POOL;
+
+    if ( !window ) {
+        fgError( "Invalid window passed to fgPlatformReshapeWindow" );
+    }
+
+    if ( window->Parent ) {
+        fgOpenGLView *view = (fgOpenGLView *)window->Window.pContext.View;
+        if ( !view ) {
+            fgError( "Invalid subwindow view in fgPlatformReshapeWindow" );
+        }
+
+        NSRect  frame      = [view frame];
+        NSView *parentView = [view superview];
+        CGFloat parentH    = parentView ? parentView.bounds.size.height : 0;
+        int     glutY      = ( parentH > 0 ) ? (int)( parentH - frame.origin.y - frame.size.height ) : 0;
+
+        frame.size = NSMakeSize( width, height );
+        if ( parentH > 0 ) {
+            frame.origin.y = parentH - glutY - frame.size.height;
+        }
+
+        [view setFrame:frame];
+        [view reshape];
+        return;
+    }
+
+    // Top-level window
     NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+    if ( !nsWindow ) {
+        fgError( "Invalid NSWindow handle in fgPlatformReshapeWindow" );
+    }
+
     [nsWindow setContentSize:NSMakeSize( width, height )];
 
-    // Update OpenGL viewport
-    [(NSOpenGLContext *)window->Window.Context makeCurrentContext];
-    glViewport( 0, 0, width, height );
+    fgOpenGLView *view = (fgOpenGLView *)window->Window.pContext.View;
+    if ( !view ) {
+        view = (fgOpenGLView *)nsWindow.contentView;
+    }
+    if ( !view ) {
+        fgError( "Invalid OpenGLView in fgPlatformReshapeWindow" );
+    }
+
+    [view reshape];
 }
 
 BOOL isValidOpenGLContext( int MajorVersion, int MinorVersion, int ContextFlags, int ContextProfile )
 {
+    AUTORELEASE_POOL;
+
     // Case 1: OpenGL 2.1 or below (Compatibility mode)
     if ( MajorVersion < 2 || ( MajorVersion == 2 && MinorVersion <= 1 ) ) {
         if ( ContextProfile != 0 && ContextProfile != GLUT_COMPATIBILITY_PROFILE ) {
@@ -551,6 +989,62 @@ BOOL isValidOpenGLContext( int MajorVersion, int MinorVersion, int ContextFlags,
     return NO; // Any other configuration is invalid
 }
 
+static void fgOpenSubWindow( SFG_Window *window, int x, int y, int w, int h )
+{
+    AUTORELEASE_POOL;
+
+    // subwindow: implement as a child NSView inside the parent window's view.
+    //
+    // Note on coordinates:
+    // - GLUT subwindow coordinates are relative to the parent content area, with an upper-left origin.
+    // - Cocoa view coordinates are relative to the superview, with a lower-left origin.
+    //   So we convert Y by: cocoaY = parentHeight - glutY - height.
+    if ( !window->Parent ) {
+        fgError( "Subwindow requested without a parent" );
+    }
+
+    NSWindow            *topLevelWindow = (NSWindow *)window->Parent->Window.Handle;
+    fgOpenGLView        *parentView     = (fgOpenGLView *)window->Parent->Window.pContext.View;
+    NSOpenGLPixelFormat *pixelFormat    = window->Parent->Window.pContext.PixelFormat;
+
+    if ( !topLevelWindow || !parentView || !pixelFormat ) {
+        fgError( "Invalid parent window for subwindow creation" );
+    }
+
+    CGFloat parentH = parentView.bounds.size.height;
+    NSRect  frame   = NSMakeRect( x, parentH - y - h, w, h );
+
+    fgOpenGLView *openGLView = [[fgOpenGLView alloc] initWithFrame:frame pixelFormat:pixelFormat];
+    if ( !openGLView ) {
+        fgError( "Failed to create fgOpenGLView (subwindow)" );
+    }
+    [openGLView setWantsBestResolutionOpenGLSurface:NO];
+    [parentView addSubview:openGLView];
+    [openGLView updateTrackingAreas];
+    openGLView.fgWindow = window;
+
+    NSOpenGLContext *glContext = [[NSOpenGLContext alloc] initWithFormat:pixelFormat shareContext:nil];
+    if ( !glContext ) {
+        fgError( "Failed to create NSOpenGLContext (subwindow)" );
+    }
+    [glContext setView:openGLView];
+    [glContext makeCurrentContext];
+
+    [openGLView release];
+    [openGLView reshape];
+
+    NSRect backingBounds                    = [openGLView convertRectToBacking:[openGLView bounds]];
+    window->State.pWState.FrameBufferWidth  = (int)backingBounds.size.width;
+    window->State.pWState.FrameBufferHeight = (int)backingBounds.size.height;
+    window->State.Visible                   = window->Parent->State.Visible;
+    window->Window.Handle                   = topLevelWindow;
+    window->Window.Context                  = glContext;
+    window->Window.pContext.View            = openGLView;
+    window->Window.pContext.PixelFormat     = pixelFormat;
+
+    return;
+}
+
 /*
  * Set the current window’s OpenGL context
  * This is a long function, but it’s mostly boilerplate code so keeping it all in one place
@@ -566,8 +1060,10 @@ void fgPlatformOpenWindow( SFG_Window *window,
     GLboolean                          gameMode,
     GLboolean                          isSubWindow )
 {
+    AUTORELEASE_POOL;
+
     //
-    // 0. Sanity Checks
+    // 0. Sanity Checks and Subwindow Handling
     //
 
     if ( fgState.ContextFlags & GLUT_DEBUG ) {
@@ -577,8 +1073,21 @@ void fgPlatformOpenWindow( SFG_Window *window,
 
     if ( !isValidOpenGLContext(
              fgState.MajorVersion, fgState.MinorVersion, fgState.ContextFlags, fgState.ContextProfile ) ) {
-        fgError(
-            "ERROR - MacOS only supports Compatibility OpenGL 2.1 and below OR OpenGL Core Profile 3.2 through 4.1" );
+        fgError( "ERROR - MacOS only supports Compatibility OpenGL 2.1 and below OR OpenGL Core Profile 3.2 "
+                 "through 4.1" );
+    }
+
+    //
+    // Handle subwindow creation.
+    //
+    // This is a shortened version that reuses the parent window's pixel format and delegate
+    // but creates a new opengl context and fgOpenGLView as a child of the parent window's content view.
+    //
+
+    if ( isSubWindow ) {
+
+        fgOpenSubWindow( window, positionUse ? x : 0, positionUse ? y : 0, sizeUse ? w : 300, sizeUse ? h : 300 );
+        return;
     }
 
     //
@@ -623,11 +1132,16 @@ void fgPlatformOpenWindow( SFG_Window *window,
         attrs[attrIndex++] = NSOpenGLPFASamples;
         attrs[attrIndex++] = fgState.SampleNumber;
     }
+
+    // Note sRGB framebuffer always enabled, but need
+    // glEnable(GL_FRAMEBUFFER_SRGB) for sRGB encoding to actually take effect
+    // on writes.
+
     // profile selection
     attrs[attrIndex++] = NSOpenGLPFAOpenGLProfile;
-    if ( fgState.MajorVersion == 3 )
+    if ( fgState.MajorVersion == 3 && !window->IsMenu )
         attrs[attrIndex++] = NSOpenGLProfileVersion3_2Core;
-    else if ( fgState.MajorVersion == 4 )
+    else if ( fgState.MajorVersion == 4 && !window->IsMenu )
         attrs[attrIndex++] = NSOpenGLProfileVersion4_1Core;
     else
         attrs[attrIndex++] = NSOpenGLProfileVersionLegacy;
@@ -643,10 +1157,6 @@ void fgPlatformOpenWindow( SFG_Window *window,
     // 2. Create fgOpenGLView without a pixel format (the pixel format is used later in step 5)
     //
 
-    // Flip y coordinate for OpenGL
-    y = positionUse ? fgDisplay.ScreenHeight - y - h : fgDisplay.ScreenHeight - h;
-    x = positionUse ? x : 0;
-
     //
     // HACK: The OpenGL accumulation buffer on macOS does not resize with the window. To ensure it's
     // large enough for any potential size, we initialize the OpenGL context with a fullscreen view.
@@ -660,9 +1170,11 @@ void fgPlatformOpenWindow( SFG_Window *window,
     // simplicity.
     //
     NSRect fullscreenFrame = [NSScreen mainScreen].frame;
-    NSRect frame           = NSMakeRect( x, y, sizeUse ? w : 300, sizeUse ? h : 300 );
+    NSRect frame           = NSMakeRect( 0, 0, sizeUse ? w : 300, sizeUse ? h : 300 );
 
-    fgOpenGLView *openGLView = [[fgOpenGLView alloc] initWithFrame:fullscreenFrame];
+    frame.origin = fghFreeglutToCocoaScreenPoint( window, positionUse ? x : 0, positionUse ? y : 0, frame.size.height );
+
+    fgOpenGLView *openGLView = [[fgOpenGLView alloc] initWithFrame:fullscreenFrame pixelFormat:pixelFormat];
     if ( !openGLView ) {
         fgError( "Failed to create fgOpenGLView" );
     }
@@ -692,10 +1204,14 @@ void fgPlatformOpenWindow( SFG_Window *window,
                                                          defer:NO];
     [nsWindow setAcceptsMouseMovedEvents:YES];
     [nsWindow setTitle:[NSString stringWithUTF8String:title ? title : "freeglut"]];
+    [nsWindow setReleasedWhenClosed:YES]; // This is the default, but being explicit
     window->Window.Handle = nsWindow;
 
     // use the fgOpenGLView as the content view
     [nsWindow setContentView:openGLView];
+    [openGLView updateTrackingAreas];
+    window->Window.pContext.View = openGLView;
+    [openGLView release]; // NSWindow retains a reference so we can release our own
 
     //
     // 4. Set window delegate
@@ -716,9 +1232,10 @@ void fgPlatformOpenWindow( SFG_Window *window,
     [glContext setView:openGLView];
     window->Window.Context = glContext;
 
-    // Now that the fullscreen context is created, resize the window to the requested frame.
+    // Now that the fullscreen context is created, resize and position the window to the requested frame.
     // This triggers the reshape callback, which sets the correct viewport
     [nsWindow setContentSize:frame.size];
+    [nsWindow setFrameOrigin:frame.origin];
 
     //
     // 6. Make the context current for OpenGL rendering
@@ -731,7 +1248,8 @@ void fgPlatformOpenWindow( SFG_Window *window,
     //
 
     if ( !window->IsMenu ) {
-        [nsWindow makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];    // Ensure window is focused
+        [nsWindow makeKeyAndOrderFront:nil];      // Brings window to front
         [nsWindow makeFirstResponder:openGLView]; // Ensure view receives events
         window->State.Visible = GL_TRUE;
     }
@@ -740,28 +1258,28 @@ void fgPlatformOpenWindow( SFG_Window *window,
     // 8. Store initial window size
     //
 
-    window->State.pWState.OldWidth  = frame.size.width;
-    window->State.pWState.OldHeight = frame.size.height;
-
     // Get the actual framebuffer dimensions
     NSRect backingBounds                    = [openGLView convertRectToBacking:[openGLView bounds]];
     window->State.pWState.FrameBufferWidth  = (int)backingBounds.size.width;
     window->State.pWState.FrameBufferHeight = (int)backingBounds.size.height;
 
+    // Also set the standard freeglut window state width and height
+    window->State.Width  = window->State.pWState.FrameBufferWidth;
+    window->State.Height = window->State.pWState.FrameBufferHeight;
+
     //
     // 9. Setup CVLinkDisplay for VSync
     //
 
-    // Create and configure CVDisplayLink
+    // Create and configure CVDisplayLink, if not already created
 #ifdef USE_CVDISPLAYLINK
-    if ( fgState.DisplayMode & GLUT_DOUBLE ) {
+    if ( ( fgState.DisplayMode & GLUT_DOUBLE ) && !fgDisplay.pDisplay.DisplayLink ) {
         CVDisplayLinkCreateWithActiveCGDisplays( (CVDisplayLinkRef *)&fgDisplay.pDisplay.DisplayLink );
-        CVDisplayLinkSetOutputCallback(
-            fgDisplay.pDisplay.DisplayLink, &fgDisplayLinkCallback, (__bridge void *)openGLView );
+        CVDisplayLinkSetOutputCallback( fgDisplay.pDisplay.DisplayLink, &fgDisplayLinkCallback, nil );
         CVDisplayLinkStart( fgDisplay.pDisplay.DisplayLink );
     }
 #else
-    // As of macOS 15, VSync is not functional, so CVDisplayLink is the recommended way to handle VSync
+    // As of macOS 26, VSync is not functional, so CVDisplayLink is the recommended way to handle VSync
 
     // Set the swap interval parameter
     GLint swapInterval = 1; // 1 for VSync, 0 for no VSync
@@ -781,15 +1299,55 @@ void fgPlatformOpenWindow( SFG_Window *window,
  */
 void fgPlatformCloseWindow( SFG_Window *window )
 {
-    NSWindow        *nsWindow = (NSWindow *)window->Window.Handle;
-    NSOpenGLContext *context  = (NSOpenGLContext *)window->Window.Context;
+    AUTORELEASE_POOL;
 
-    [context clearDrawable];
+    NSWindow            *nsWindow    = (NSWindow *)window->Window.Handle;
+    NSOpenGLContext     *context     = (NSOpenGLContext *)window->Window.Context;
+    fgWindowDelegate    *delegate    = (fgWindowDelegate *)[nsWindow delegate];
+    NSOpenGLPixelFormat *pixelFormat = window->Window.pContext.PixelFormat;
+    fgOpenGLView        *view        = window->Window.pContext.View;
 
-    [nsWindow close];
+    // Unbind OpenGL context from the view
+    if ( context ) {
+        [context clearDrawable];
+    }
+
+    // Subwindow: detach view only
+    if ( window->Parent ) {
+        if ( view ) {
+            [view removeFromSuperview];
+        }
+    }
+    else if ( nsWindow ) { // Top-level window
+        if ( delegate ) {
+            delegate.fgWindow = nil;
+            [nsWindow setDelegate:nil];
+        }
+
+        // TODO: we should probably remove all subviews left here incase the
+        // subviews are torn down after the parent window. Dont forget to invalidate
+        // all Children windows' pContext.View pointers too.
+        // TODO: Teardown currently depends on destruction order and is fragile.
+        // Consider revisiting resource ownership so subwindows retain references to
+        // top-level resources (e.g., pixelFormat, delegate).
+
+        // CRITICAL: Detach the content view before closing the window.
+        [nsWindow setContentView:nil];
+
+        // Close the Window
+        [nsWindow close];
+        [delegate release];
+        [pixelFormat release];
+    }
 
     [context release];
-    [nsWindow release];
+    [(NSCursor *)window->Window.pContext.Cursor release];
+
+    window->Window.Handle               = nil;
+    window->Window.Context              = nil;
+    window->Window.pContext.PixelFormat = nil;
+    window->Window.pContext.View        = nil;
+    window->Window.pContext.Cursor      = nil;
 }
 
 /*
@@ -797,7 +1355,37 @@ void fgPlatformCloseWindow( SFG_Window *window )
  */
 void fgPlatformShowWindow( SFG_Window *window )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( window->Parent ) {
+        fgOpenGLView *view = (fgOpenGLView *)window->Window.pContext.View;
+        if ( view ) {
+            [view setHidden:NO];
+        }
+        window->State.Visible = GL_TRUE;
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+
+    if ( [nsWindow isMiniaturized] ) {
+        [nsWindow deminiaturize:nil];
+    }
+
+    if ( window->IsMenu ) {
+        /*
+         * The menu activation path queues both resize and position work.
+         * Reapply the desired position here, after resize work has already
+         * completed, so the top-left anchor uses the final menu height.
+         */
+        fgPlatformPositionWindow( window, window->State.DesiredXpos, window->State.DesiredYpos );
+        [nsWindow orderFront:nil];
+    }
+    else {
+        [NSApp activateIgnoringOtherApps:YES]; // Ensure window is focused
+        [nsWindow makeKeyAndOrderFront:nil];   // Brings window to front
+    }
+    window->State.Visible = GL_TRUE;
 }
 
 /*
@@ -805,7 +1393,20 @@ void fgPlatformShowWindow( SFG_Window *window )
  */
 void fgPlatformHideWindow( SFG_Window *window )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( window->Parent ) {
+        fgOpenGLView *view = (fgOpenGLView *)window->Window.pContext.View;
+        if ( view ) {
+            [view setHidden:YES];
+        }
+        window->State.Visible = GL_FALSE;
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+    [nsWindow orderOut:nil];
+    window->State.Visible = GL_FALSE;
 }
 
 /*
@@ -813,7 +1414,16 @@ void fgPlatformHideWindow( SFG_Window *window )
  */
 void fgPlatformIconifyWindow( SFG_Window *window )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( window->Parent ) {
+        // Subwindows cannot be iconified independently
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+    [nsWindow miniaturize:nil];
+    window->State.Visible = GL_FALSE;
 }
 
 /*
@@ -821,7 +1431,15 @@ void fgPlatformIconifyWindow( SFG_Window *window )
  */
 void fgPlatformGlutSetWindowTitle( const char *str )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    // Ignore subwindows
+    if ( fgStructure.CurrentWindow && fgStructure.CurrentWindow->Parent ) {
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)fgStructure.CurrentWindow->Window.Handle;
+    [nsWindow setTitle:[NSString stringWithUTF8String:str]];
 }
 
 /*
@@ -829,7 +1447,15 @@ void fgPlatformGlutSetWindowTitle( const char *str )
  */
 void fgPlatformGlutSetIconTitle( const char *str )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    // Ignore subwindows
+    if ( fgStructure.CurrentWindow && fgStructure.CurrentWindow->Parent ) {
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)fgStructure.CurrentWindow->Window.Handle;
+    [nsWindow setMiniwindowTitle:[NSString stringWithUTF8String:str]];
 }
 
 /*
@@ -837,7 +1463,39 @@ void fgPlatformGlutSetIconTitle( const char *str )
  */
 void fgPlatformPositionWindow( SFG_Window *window, int x, int y )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    SFG_PlatformWindowState *pWState = &window->State.pWState;
+
+    if ( !pWState ) {
+        fgError( "Invalid platform window state in fgPlatformPositionWindow" );
+    }
+
+    if ( window->Parent ) {
+        fgOpenGLView *view = (fgOpenGLView *)window->Window.pContext.View;
+        if ( !view ) {
+            fgError( "Invalid subwindow view in fgPlatformPositionWindow" );
+        }
+
+        NSView *parentView = [view superview];
+        CGFloat parentH    = parentView ? parentView.bounds.size.height : 0;
+        NSRect  frame      = [view frame];
+        frame.origin       = NSMakePoint( x, parentH - y - frame.size.height );
+        [view setFrameOrigin:frame.origin];
+        [view reshape];
+        return;
+    }
+
+    // Top-level: flip y coordinate for Cocoa (bottom-left origin)
+    NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+    NSRect    frame    = [nsWindow frame];
+
+#ifdef ANIMATE_WINDOW_POSITION
+    frame.origin = fghFreeglutToCocoaScreenPoint( window, x, y, frame.size.height );
+    [nsWindow setFrame:frame display:YES animate:YES];
+#else
+    [nsWindow setFrameOrigin:fghFreeglutToCocoaScreenPoint( window, x, y, frame.size.height )];
+#endif
 }
 
 /*
@@ -845,7 +1503,14 @@ void fgPlatformPositionWindow( SFG_Window *window, int x, int y )
  */
 void fgPlatformPushWindow( SFG_Window *window )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( window->Parent ) {
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+    [nsWindow orderBack:nil];
 }
 
 /*
@@ -853,7 +1518,14 @@ void fgPlatformPushWindow( SFG_Window *window )
  */
 void fgPlatformPopWindow( SFG_Window *window )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( window->Parent ) {
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
+    [nsWindow orderFront:nil];
 }
 
 /*
@@ -861,11 +1533,20 @@ void fgPlatformPopWindow( SFG_Window *window )
  */
 void fgPlatformFullScreenToggle( SFG_Window *win )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( win->Parent ) {
+        return;
+    }
+
+    NSWindow *nsWindow = (NSWindow *)win->Window.Handle;
+    [nsWindow toggleFullScreen:nil];
 }
 
 void fgPlatformSetWindow( SFG_Window *window )
 {
+    AUTORELEASE_POOL;
+
     if ( window && window->Window.Context ) {
         [(NSOpenGLContext *)window->Window.Context makeCurrentContext];
     }

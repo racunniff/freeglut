@@ -31,18 +31,25 @@ fg_time_t fgPlatformSystemTime( void );
 
 void fgPlatformInitialize( const char *displayName )
 {
-    // Initialize the Cocoa application
-    [NSApplication sharedApplication]; // This creates the singleton instance of NSApplication (NSApp)
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    AUTORELEASE_POOL;
 
-    // Get the main screen properties
-    NSScreen *mainScreen   = [NSScreen mainScreen];
-    NSRect    screenFrame  = [mainScreen visibleFrame]; // visibleFrame excludes the menu bar and dock
-    fgDisplay.ScreenWidth  = screenFrame.size.width;
-    fgDisplay.ScreenHeight = screenFrame.size.height;
+    static BOOL application_initialized;
+
+    // Initialize the Cocoa application if not already done
+    if ( !application_initialized ) {
+        [NSApplication sharedApplication]; // This creates the singleton instance of NSApplication (NSApp)
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        application_initialized = YES;
+    }
+
+    // Get the primary screen properties
+    NSScreen *primaryScreen = [[NSScreen screens] objectAtIndex:0];
+    NSRect    screenFrame   = [primaryScreen visibleFrame]; // visibleFrame excludes the menu bar and dock
+    fgDisplay.ScreenWidth   = screenFrame.size.width;
+    fgDisplay.ScreenHeight  = screenFrame.size.height;
 
     // Calculate screen size in millimeters
-    NSNumber         *screenNumber  = mainScreen.deviceDescription[@"NSScreenNumber"];
+    NSNumber         *screenNumber  = primaryScreen.deviceDescription[@"NSScreenNumber"];
     CGDirectDisplayID displayID     = [screenNumber unsignedIntValue];
     CGSize            displaySizeMM = CGDisplayScreenSize( displayID );
     fgDisplay.ScreenWidthMM         = displaySizeMM.width;
@@ -72,6 +79,8 @@ void fgPlatformInitialize( const char *displayName )
 
 void fgPlatformDeinitialiseInputDevices( void )
 {
+    AUTORELEASE_POOL;
+
     fghCloseInputDevices( );
 
     fgState.JoysticksInitialised = GL_FALSE;
@@ -80,6 +89,8 @@ void fgPlatformDeinitialiseInputDevices( void )
 
 void fgPlatformCloseDisplay( void )
 {
+    AUTORELEASE_POOL;
+
     // Clean up display-related resources
     if ( fgDisplay.pDisplay.DisplayLink != NULL ) {
         CVDisplayLinkStop( fgDisplay.pDisplay.DisplayLink );
@@ -90,6 +101,8 @@ void fgPlatformCloseDisplay( void )
 
 void fgPlatformDestroyContext( SFG_PlatformDisplay pDisplay, SFG_WindowContextType MContext )
 {
+    AUTORELEASE_POOL;
+
     NSOpenGLContext *context = (NSOpenGLContext *)MContext;
     [context clearDrawable]; // Ensure the context is detached from any drawable
     [context release];

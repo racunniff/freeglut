@@ -21,7 +21,10 @@
 #define FREEGLUT_INTERNAL_COCOA_H
 
 /* Add '#define DEBUG_LOG' for debug logging */
+
+#ifndef NDEBUG
 #define UNIMPLEMENTED_WARNING
+#endif
 
 /* Use CVDisplayLink for display synchronization */
 #define USE_CVDISPLAYLINK
@@ -69,21 +72,30 @@ static void FGUNUSED DBG( const char *fmt, ... )
 #define FREEGLUT_MENU_PEN_HFORE_COLORS { 0.0f, 0.0f, 0.0f, 1.0f }
 #define FREEGLUT_MENU_PEN_HBACK_COLORS { 1.0f, 1.0f, 1.0f, 1.0f }
 
+/* Autorelease pool management */
+extern void       *objc_autoreleasePoolPush( void );
+extern void        objc_autoreleasePoolPop( void *pool );
+static inline void autorelease_pool_cleanup( void **pool )
+{
+    objc_autoreleasePoolPop( *pool );
+}
+#define AUTORELEASE_POOL \
+    void *pool __attribute__( ( cleanup( autorelease_pool_cleanup ) ) ) = objc_autoreleasePoolPush( )
+
 /* Platform-specific display structure */
 struct CocoaPlatformDisplay {
     void *DisplayLink; /* Core Video Display Link for vsync - CVDisplayLinkRef */
 };
 
-/* Platform-specific window context */
+/* Per SFG_Window context. Instanced for new GLUT windows or subwindows */
 struct CocoaPlatformContext {
-    void *CocoaContext; /* OpenGL context - NSOpenGLContext* */
-    void *PixelFormat;  /* Pixel format - NSOpenGLPixelFormat* */
+    void *PixelFormat; /* Pixel format - NSOpenGLPixelFormat* */
+    void *View;        /* This window or subwindow's view - NSOpenGLView* */
+    void *Cursor;      /* glutSetCursor cursor - NSCursor*, nil = GLUT_CURSOR_INHERIT */
 };
 
-/* Platform window state info */
+/* Per NSWindow state info. Instanced only for new GLUT windows, referenced by subwindows */
 struct CocoaWindowState {
-    int OldWidth;
-    int OldHeight;
     int FrameBufferWidth;
     int FrameBufferHeight;
 };

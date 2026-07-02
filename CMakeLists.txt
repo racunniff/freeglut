@@ -1,4 +1,4 @@
-CMAKE_MINIMUM_REQUIRED(VERSION 3.1...3.5 FATAL_ERROR)
+CMAKE_MINIMUM_REQUIRED(VERSION 3.1...4.2 FATAL_ERROR)
 PROJECT(freeglut LANGUAGES C)
 
 #######################
@@ -29,7 +29,7 @@ SET(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/lib)
 # setup version numbers
 # XXX: Update these for each release!
 set(VERSION_MAJOR 3)
-set(VERSION_MINOR 6)
+set(VERSION_MINOR 8)
 set(VERSION_PATCH 0)
 set(VERSION ${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH})
 
@@ -38,8 +38,8 @@ CONFIGURE_FILE(src/fg_version.h.in src/fg_version.h)
 
 # shared lib version numbers (XXX: change before release)
 set(SO_MAJOR 3)		# increment on backwards incompatible API/ABI changes
-set(SO_MINOR 12)	# increment on backwards compatible API additions
-set(SO_REV 1)		# increment if only internal changes happened between releases
+set(SO_MINOR 13)	# increment on backwards compatible API additions
+set(SO_REV 0)		# increment if only internal changes happened between releases
 
 # FREEGLUT_BUILD_SHARED_LIBS is already a standard CMake variable, but we need to
 # re-declare it here so it will show up in the GUI.
@@ -407,12 +407,25 @@ ELSE()
     endif()
 
     if(NOT CMAKE_VERSION VERSION_LESS "3.10")
-      FIND_PACKAGE(OpenGL REQUIRED COMPONENTS OpenGL)
-      LIST(APPEND LIBS OpenGL::GL)
+      if(FREEGLUT_WAYLAND)
+        # Wayland/EGL must not pull in GLX
+        FIND_PACKAGE(OpenGL REQUIRED COMPONENTS EGL OpenGL)
+        LIST(APPEND LIBS OpenGL::EGL OpenGL::OpenGL)
+      else()
+        FIND_PACKAGE(OpenGL REQUIRED COMPONENTS OpenGL)
+        LIST(APPEND LIBS OpenGL::GL)
+      endif()
     else()
       FIND_PACKAGE(OpenGL REQUIRED)
-      LIST(APPEND LIBS ${OPENGL_gl_LIBRARY})
-      INCLUDE_DIRECTORIES(${OPENGL_INCLUDE_DIR})
+      if(FREEGLUT_WAYLAND)
+        LIST(GET OPENGL_LIBRARIES 0 _OPENGL_LIB)
+        GET_FILENAME_COMPONENT(_OPENGL_LIBDIR ${_OPENGL_LIB} DIRECTORY)
+        FIND_LIBRARY(EGL_LIBRARY EGL HINTS ${_OPENGL_LIBDIR})
+        LIST(APPEND LIBS ${EGL_LIBRARY})
+      else()
+        LIST(APPEND LIBS ${OPENGL_gl_LIBRARY})
+        INCLUDE_DIRECTORIES(${OPENGL_INCLUDE_DIR})
+      endif()
     endif()
 
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -559,13 +572,13 @@ ENDIF()
 # The generated config.h is placed in the project's build directory, just to
 # ensure that all CMake-generated files are kept away from the main source tree.
 # As a result, the build directory must to be added to the include path list.
-CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/config.h.in ${CMAKE_BINARY_DIR}/config.h)
+CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/cmake/config.h.in ${CMAKE_BINARY_DIR}/config.h)
 INCLUDE_DIRECTORIES(BEFORE ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 ADD_DEFINITIONS(-DHAVE_CONFIG_H)
 IF(WIN32)
     # we also have to generate freeglut.rc, which contains the version
     # number
-    CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/freeglut.rc.in ${CMAKE_BINARY_DIR}/freeglut.rc)
+    CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/cmake/freeglut.rc.in ${CMAKE_BINARY_DIR}/freeglut.rc)
     IF (MSVC AND NOT CMAKE_CL_64)
         # .def file only for 32bit Windows builds with Visual Studio
         CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/src/freeglutdll.def.in ${CMAKE_BINARY_DIR}/freeglutdll.def)
@@ -761,6 +774,9 @@ ADD_DEMO(keyboard        progs/demos/keyboard/keyboard.c)
 ADD_DEMO(indexed_color   progs/demos/indexed_color/idxcol.c)
 ADD_DEMO(3dview          progs/demos/3dview/3dview.c)
 ADD_DEMO(accum           progs/demos/accum/accum.c)
+ADD_DEMO(windows         progs/demos/windows/windows.c)
+ADD_DEMO(vsync           progs/demos/vsync/vsync.c)
+ADD_DEMO(fonts           progs/demos/fonts/fonts.c)
 
 #######################
 # INSTALLATION
@@ -803,7 +819,7 @@ ENDIF()
 IF(FREEGLUT_BUILD_STATIC_LIBS)
   LIST(APPEND PC_CFLAGS -DFREEGLUT_STATIC)
 ENDIF()
-CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/freeglut.pc.in ${CMAKE_BINARY_DIR}/freeglut.pc @ONLY)
+CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/cmake/freeglut.pc.in ${CMAKE_BINARY_DIR}/freeglut.pc @ONLY)
 if(NOT FREEGLUT_INSTALL_PKGCONFIGDIR)
 	SET(FREEGLUT_INSTALL_PKGCONFIGDIR ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 endif()
@@ -823,7 +839,7 @@ EXPORT(EXPORT FreeGLUTTargets
     FILE "${CMAKE_CURRENT_BINARY_DIR}/FreeGLUT/FreeGLUTTargets.cmake"
     NAMESPACE FreeGLUT::
 )
-CONFIGURE_FILE(FreeGLUTConfig.cmake.in
+CONFIGURE_FILE(cmake/FreeGLUTConfig.cmake.in
     "${CMAKE_CURRENT_BINARY_DIR}/FreeGLUT/FreeGLUTConfig.cmake"
     @ONLY
 )

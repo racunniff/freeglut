@@ -24,6 +24,18 @@
 
 void fgPlatformSetWindow( SFG_Window *window );
 
+extern void fghOnReshapeNotify( SFG_Window *window, int width, int height, GLboolean forceNotify );
+extern void fghOnPositionNotify( SFG_Window *window, int x, int y, GLboolean forceNotify );
+extern void fgPlatformFullScreenToggle( SFG_Window *win );
+extern void fgPlatformPositionWindow( SFG_Window *window, int x, int y );
+extern void fgPlatformReshapeWindow( SFG_Window *window, int width, int height );
+extern void fgPlatformPushWindow( SFG_Window *window );
+extern void fgPlatformPopWindow( SFG_Window *window );
+
+extern void fgPlatformHideWindow( SFG_Window *window );
+extern void fgPlatformIconifyWindow( SFG_Window *window );
+extern void fgPlatformShowWindow( SFG_Window *window );
+
 fg_time_t fgPlatformSystemTime( void )
 {
     uint64_t now_ns = clock_gettime_nsec_np( CLOCK_REALTIME );
@@ -73,24 +85,74 @@ void fgPlatformProcessSingleEvent( void )
 
 void fgPlatformMainLoopPreliminaryWork( void )
 {
-    [NSApp finishLaunching];               // Completes the app launch process
-    [NSApp activateIgnoringOtherApps:YES]; // Bring app to the front
+    AUTORELEASE_POOL;
+
+    static BOOL application_initialized;
+
+    // Initialize the Cocoa application if not already done
+    if ( !application_initialized ) {
+        [NSApp finishLaunching]; // Completes the app launch process
+        application_initialized = YES;
+    }
+
+    // Bring app to the front
+    // Use the modern API which is more reliable than activateIgnoringOtherApps:
+    if ( @available( macOS 10.9, * ) ) {
+        [[NSRunningApplication currentApplication]
+            activateWithOptions:( NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps )];
+    }
+    else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
 }
 
-/* deal with work list items */
+/* Upon initial window creation, Force notify of initial position and reshape */
 void fgPlatformInitWork( SFG_Window *window )
 {
-    PART_IMPL;
-    // NSWindow *nsWindow = (NSWindow *)window->Window.Handle;
-    // Placeholder for initialization tasks
+    AUTORELEASE_POOL;
+
+    fghOnPositionNotify( window, window->State.Xpos, window->State.Ypos, GL_TRUE );
+
+    // framebuffer dimensions already captured during window creation
+    fghOnReshapeNotify(
+        window, window->State.pWState.FrameBufferWidth, window->State.pWState.FrameBufferHeight, GL_TRUE );
 }
 
 void fgPlatformPosResZordWork( SFG_Window *window, unsigned int workMask )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    if ( workMask & GLUT_FULL_SCREEN_WORK )
+        fgPlatformFullScreenToggle( window );
+    if ( workMask & GLUT_POSITION_WORK )
+        fgPlatformPositionWindow( window, window->State.DesiredXpos, window->State.DesiredYpos );
+    if ( workMask & GLUT_SIZE_WORK )
+        fgPlatformReshapeWindow( window, window->State.DesiredWidth, window->State.DesiredHeight );
+    if ( workMask & GLUT_ZORDER_WORK ) {
+        if ( window->State.DesiredZOrder < 0 )
+            fgPlatformPushWindow( window );
+        else
+            fgPlatformPopWindow( window );
+    }
 }
 
 void fgPlatformVisibilityWork( SFG_Window *window )
 {
-    TODO_IMPL;
+    AUTORELEASE_POOL;
+
+    SFG_Window *win = window;
+    switch ( window->State.DesiredVisibility ) {
+    case DesireHiddenState:
+        fgPlatformHideWindow( window );
+        break;
+    case DesireIconicState:
+        /* Call on top-level window */
+        while ( win->Parent )
+            win = win->Parent;
+        fgPlatformIconifyWindow( win );
+        break;
+    case DesireNormalState:
+        fgPlatformShowWindow( window );
+        break;
+    }
 }
